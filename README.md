@@ -116,9 +116,48 @@ Progress is also available during `sync --dry-run`.
 `sync` first completes page, album, and tagged-user enumeration and reconciles those
 source IDs in SQLite. Deep metadata, container, and face-tag hydration is then
 limited to new items and prior hydration failures; successfully hydrated old
-items are not rehydrated on later runs. It then atomically downloads the
-selected union. A temporary file is checksummed and fsynced before rename.
-Re-running is idempotent and verifies/reuses existing archive files.
+items are not rehydrated on later runs.
+
+It then checks local files before requesting download links. A completed file
+with matching requested quality, path, byte count, modification time and change
+time is reused without reading its contents, extracting metadata, or rewriting
+its download record. Download links are requested only for missing files.
+Progress separates "Checking local files" from actual "Downloading files"; the
+summary's completed count includes reused files. Completion, metadata and
+verification changes are committed in batches of up to 50 files.
+
+New downloads are checksummed and fsynced to a temporary file before atomic
+publication, and never overwrite an existing destination. Before publication,
+the checksum and intended path are committed as a pending download so a crash
+cannot strand a published file without a trusted baseline. Restarting sync
+checks and recovers published pending files, or retries missing ones.
+New files are read back and compared with the streamed checksum before their
+timestamps are cached. Image metadata is
+inspected only for newly downloaded files (or through the explicit metadata
+backfill). Existing files with changed attributes, or old database records with
+no attribute cache, are hashed once and compared against the saved checksum.
+Successful comparison refreshes verification facts while preserving the checksum
+baseline and original download completion time.
+
+A checksum mismatch fails the item, preserves its local bytes and the saved
+checksum, and makes sync exit nonzero. Files without a recorded checksum are
+also preserved for inspection instead of silently adopted. Run `vidigami verify`
+to investigate, and preserve suspect files before restoring a trusted copy.
+A missing file can be downloaded again, but its contents must match an existing
+checksum baseline. Changing the configured quality for a recorded file requires
+a separate archive and state database; sync will not silently reuse or replace
+the prior quality. Legacy records whose actual fallback quality differs from
+the requested quality need inspection because the old schema did not retain
+the requested quality.
+
+Attribute checks are a performance shortcut, not full integrity verification:
+corruption that leaves those attributes unchanged can go unnoticed by sync.
+Use `vidigami verify` periodically and after migrations for a full SHA-256
+comparison against saved checksums. Verification includes previously failed
+items that retain a checksum baseline, never replaces that baseline, and
+refreshes the attribute cache only after a successful comparison. The first
+sync after upgrading may need one full comparison pass for old records;
+running `verify` first establishes that cache instead.
 
 `pages` lists every page in the configured `space_id` using the GraphQL API.
 Its JSON output contains each page's opaque ID and display name, for example
@@ -134,6 +173,23 @@ EXIF timestamps without an offset remain timezone-unknown wall-clock values;
 filesystem times and Vidigami `createdAt` are never treated as camera capture
 time. Unsupported formats such as HEIC remain safely unfilled until a decoder
 is available. The command neither contacts Vidigami nor redownloads files.
+
+## Scheduling on Linux
+
+`scripts/cron-run.sh` runs sync and then generates both reports, stopping on
+failure. It uses the checkout's virtualenv and local configuration, restricts
+new file permissions, and logs start/end times and exit status. Routine runs
+do not include a full checksum pass; run `vidigami verify` separately.
+
+For a daily 17:00 run, add an entry to your user's crontab using absolute paths:
+
+```cron
+0 17 * * * /usr/bin/flock -n /absolute/state/sync.lock /absolute/checkout/scripts/cron-run.sh >> /absolute/logs/daily-sync.log 2>&1
+```
+
+Create the state and log directories first, and use a private log file.
+The lock prevents overlapping scheduled runs. Cron uses the host timezone;
+confirm it matches the intended local timezone, including daylight saving time.
 
 ## Scheduling on macOS
 

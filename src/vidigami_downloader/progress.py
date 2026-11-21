@@ -19,6 +19,7 @@ class ProgressEvent:
         "Discovering albums",
         "Discovering tagged media",
         "Checking metadata",
+        "Checking local files",
         "Fetching download links",
         "Downloading files",
     ]
@@ -69,7 +70,7 @@ class ProgressReporter:
         counts = f" {event.completed}/{event.total}" if event.total else ""
         details = (
             f" ({event.reused} reused, {event.failed} failed)"
-            if event.stage == "Downloading files"
+            if event.stage in {"Downloading files", "Checking local files"}
             else f" ({event.failed} failed)"
             if event.failed
             else ""

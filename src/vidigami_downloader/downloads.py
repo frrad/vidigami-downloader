@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -62,6 +63,22 @@ class DownloadResult:
     sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class FileStamp:
+    """Cheap change detection, not a substitute for checksum verification."""
+
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def read(cls, path: Path) -> FileStamp:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Archive path is not a regular file")
+        return cls(info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def archive_filename(media_id: str, original_filename: str | None) -> str:
     """Return a portable, non-identifying filename for an opaque media ID."""
 
@@ -77,11 +94,14 @@ def download_media(
     timeout: float = 60.0,
     chunk_size: int = 1024 * 1024,
     opener: OpenUrl | None = None,
+    before_publish: Callable[[DownloadResult], None] | None = None,
 ) -> DownloadResult:
     """Download one object atomically and return its local checksum.
 
-    A same-filesystem temporary file is fsynced and renamed only after the
-    response is complete. An existing destination is verified and reused.
+    A same-filesystem temporary file is fsynced and published only after the
+    response is complete. Existing destinations are never adopted or overwritten;
+    the service checks their recorded checksum before reuse. The optional
+    callback must durably record the checksum and destination before publication.
     """
 
     if not item.media_id:
@@ -95,9 +115,8 @@ def download_media(
     destination = archive_directory / archive_filename(
         item.media_id, item.original_filename
     )
-    if destination.exists():
-        checksum, byte_count = hash_file(destination, chunk_size=chunk_size)
-        return DownloadResult(item.media_id, destination, byte_count, checksum)
+    if destination.exists() or destination.is_symlink():
+        raise DownloadError("Destination already exists; check its recorded checksum")
 
     open_url = opener or _open_url
     temporary_path: Path | None = None
@@ -121,7 +140,11 @@ def download_media(
                 f"Media {item.media_id!r} was incomplete "
                 f"({byte_count} of {expected} bytes)"
             )
-        os.replace(temporary_path, destination)
+        if before_publish is not None:
+            before_publish(DownloadResult(item.media_id, destination, byte_count, checksum))
+        # Publish without clobbering a file another process created meanwhile.
+        os.link(temporary_path, destination)
+        temporary_path.unlink()
         temporary_path = None
         return DownloadResult(item.media_id, destination, byte_count, checksum)
     except DownloadError:
@@ -138,10 +161,16 @@ def download_media(
 
 
 def hash_file(path: Path, *, chunk_size: int = 1024 * 1024) -> tuple[str, int]:
-    """Return the SHA-256 digest and byte length of a local file."""
+    """Hash a regular file, rejecting observable changes while reading."""
 
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    before = FileStamp.read(path)
     with path.open("rb") as source:
-        return _copy_and_hash(source, None, chunk_size=chunk_size)
+        digest, size = _copy_and_hash(source, None, chunk_size=chunk_size)
+    if FileStamp.read(path) != before or size != before.size:
+        raise OSError("Archive file changed while hashing")
+    return digest, size
 
 
 def _copy_and_hash(
@@ -187,6 +216,7 @@ __all__ = [
     "DownloadError",
     "DownloadRequest",
     "DownloadResult",
+    "FileStamp",
     "archive_filename",
     "download_media",
     "hash_file",

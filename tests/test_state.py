@@ -98,3 +98,32 @@ def test_page_reconciliation_closes_memberships_nested_under_removed_page():
     store.reconcile_page_discovery("p1", [])
     assert store.snapshot().containers == ()
     assert store.snapshot(include_removed=True).containers[0].removed_at is not None
+
+
+def test_legacy_download_migration_does_not_invent_verification_cache(tmp_path):
+    path = tmp_path / "legacy-download.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """CREATE TABLE downloads (
+            media_id TEXT PRIMARY KEY, quality TEXT, local_path TEXT,
+            byte_count INTEGER, sha256 TEXT, status TEXT NOT NULL,
+            requested_at TEXT, completed_at TEXT, last_error TEXT
+        )"""
+    )
+    connection.execute(
+        """INSERT INTO downloads(media_id, quality, local_path, byte_count, sha256, status)
+           VALUES('m1', 'original', 'archive/file.jpg', 7, 'preserved-checksum', 'complete')"""
+    )
+    connection.commit()
+    connection.close()
+    for _ in range(2):  # Idempotent migration on subsequent opens.
+        store = StateStore(path)
+        row = store.download_records()["m1"]
+        assert row["sha256"] == "preserved-checksum"
+        assert row["byte_count"] == 7
+        assert row["status"] == "complete"
+        assert row["file_mtime_ns"] is None
+        assert row["file_ctime_ns"] is None
+        assert row["verified_at"] is None
+        assert row["requested_quality"] is None
+        store.close()

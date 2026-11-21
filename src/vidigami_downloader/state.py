@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -122,6 +122,17 @@ class StateStore:
                 """UPDATE media SET last_hydrated_at=last_observed_at
                    WHERE last_hydrated_at IS NULL"""
             )
+        download_columns = {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(downloads)")
+        }
+        for name, kind in (
+            ("file_mtime_ns", "INTEGER"),
+            ("file_ctime_ns", "INTEGER"),
+            ("verified_at", "TEXT"),
+            ("requested_quality", "TEXT"),
+        ):
+            if name not in download_columns:
+                self.connection.execute(f"ALTER TABLE downloads ADD COLUMN {name} {kind}")
         self.connection.commit()
 
     def begin_sync(self, run_id: str | None = None, at: datetime | None = None) -> str:
@@ -437,12 +448,40 @@ class StateStore:
             ),
         )
 
-    def record_download(self, media_id: str, **values: object) -> None:
+    @staticmethod
+    def _download_fields(values: Mapping[str, object]) -> dict[str, object]:
         allowed = {
             "quality", "local_path", "byte_count", "sha256", "status",
             "requested_at", "completed_at", "last_error",
+            "file_mtime_ns", "file_ctime_ns", "verified_at", "requested_quality",
         }
-        fields = {key: value for key, value in values.items() if key in allowed}
+        return {key: value for key, value in values.items() if key in allowed}
+
+    def download_records(self) -> dict[str, sqlite3.Row]:
+        return {
+            row["media_id"]: row
+            for row in self.connection.execute("SELECT * FROM downloads")
+        }
+
+    def update_download(
+        self, media_id: str, *, commit: bool = True, **values: object
+    ) -> None:
+        """Update verification facts without rewriting original download timestamps."""
+        fields = self._download_fields(values)
+        if not fields:
+            return
+        assignments = ",".join(f"{key}=?" for key in fields)
+        self.connection.execute(
+            f"UPDATE downloads SET {assignments} WHERE media_id=?",
+            (*fields.values(), media_id),
+        )
+        if commit:
+            self.connection.commit()
+
+    def record_download(
+        self, media_id: str, *, commit: bool = True, **values: object
+    ) -> None:
+        fields = self._download_fields(values)
         fields.setdefault("status", "pending")
         fields.setdefault("requested_at", _ts())
         columns = ["media_id", *fields]
@@ -453,9 +492,12 @@ class StateStore:
             f"ON CONFLICT(media_id) DO UPDATE SET {updates}",
             (media_id, *fields.values()),
         )
-        self.connection.commit()
+        if commit:
+            self.connection.commit()
 
-    def update_local_metadata(self, media_id: str, metadata: LocalMediaMetadata) -> bool:
+    def update_local_metadata(
+        self, media_id: str, metadata: LocalMediaMetadata, *, commit: bool = True
+    ) -> bool:
         """Persist safe technical facts extracted from a completed local file.
 
         ``None`` values do not overwrite facts already known from another
@@ -488,5 +530,6 @@ class StateStore:
             f"UPDATE media SET {','.join(assignments)} WHERE media_id=?",
             parameters,
         )
-        self.connection.commit()
+        if commit:
+            self.connection.commit()
         return True
