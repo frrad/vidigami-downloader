@@ -33,6 +33,7 @@ class StorageConfig:
     database_path: Path = Path("state/vidigami.sqlite3")
     archive_directory: Path = Path("archive")
     reports_directory: Path = Path("reports")
+    logs_directory: Path = Path("logs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +121,7 @@ def load_config(path: Path | None = None) -> AppConfig:
             database_path=Path(storage_raw.get("database_path", "state/vidigami.sqlite3")),
             archive_directory=Path(storage_raw.get("archive_directory", "archive")),
             reports_directory=Path(storage_raw.get("reports_directory", "reports")),
+            logs_directory=Path(storage_raw.get("logs_directory", "logs")),
         ),
         network=NetworkConfig(
             request_timeout_seconds=int(network_raw.get("request_timeout_seconds", 30)),

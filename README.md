@@ -176,20 +176,29 @@ is available. The command neither contacts Vidigami nor redownloads files.
 
 ## Scheduling on Linux
 
-`scripts/cron-run.sh` runs sync and then generates both reports, stopping on
-failure. It uses the checkout's virtualenv and local configuration, restricts
-new file permissions, and logs start/end times and exit status. Routine runs
-do not include a full checksum pass; run `vidigami verify` separately.
+`vidigami cron` is a single unattended run built for cron: it syncs, then
+writes both reports. It takes the `sync.lock` file next to the database so
+scheduled runs never overlap, and appends progress, the full JSON results, and
+start/end times to `cron-sync.log` in `storage.logs_directory`.
+
+It prints only when there is something to report, so cron emails you only
+then:
+
+- new files were downloaded (a short summary);
+- some downloads failed, or the sync errored (with the last log lines);
+- the run was skipped because another sync held the lock.
+
+A run with nothing new prints nothing. Routine runs do not include a full
+checksum pass; run `vidigami verify` separately.
 
 For a daily 17:00 run, add an entry to your user's crontab using absolute paths:
 
 ```cron
-0 17 * * * /usr/bin/flock -n /absolute/state/sync.lock /absolute/checkout/scripts/cron-run.sh >> /absolute/logs/daily-sync.log 2>&1
+0 17 * * * /absolute/checkout/.venv/bin/vidigami cron --config /absolute/checkout/config.toml
 ```
 
-Create the state and log directories first, and use a private log file.
-The lock prevents overlapping scheduled runs. Cron uses the host timezone;
-confirm it matches the intended local timezone, including daylight saving time.
+Use absolute paths in `[storage]`, because cron does not run from the checkout.
+Cron uses the host timezone; confirm it matches the intended local timezone, including daylight saving time.
 
 ## Scheduling on macOS
 
