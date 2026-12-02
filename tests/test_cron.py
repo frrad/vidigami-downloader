@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import fcntl
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -144,3 +146,94 @@ def test_held_lock_skips_run(monkeypatch: Any, tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "skipped because another sync is still running" in result.output
     assert "skipped" in _log(tmp_path)
+
+
+def test_created_files_are_private(monkeypatch: Any, tmp_path: Path) -> None:
+    _fake_sync(monkeypatch, DownloadSummary(1, 1, 1, 0))
+    previous = os.umask(0o022)
+    try:
+        result = runner.invoke(app, ["cron", "--config", str(_config(tmp_path))])
+    finally:
+        os.umask(previous)
+
+    assert result.exit_code == 0
+    for path in (
+        tmp_path / "logs" / "cron-sync.log",
+        tmp_path / "state" / "sync.lock",
+        tmp_path / "reports" / "media.json",
+    ):
+        assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0, path
+
+
+def test_relative_storage_paths_resolve_against_config(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    _fake_sync(monkeypatch, DownloadSummary(1, 1, 1, 0))
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "config.toml").write_text(
+        """
+[vidigami]
+organization_id = "org|synthetic"
+space_id = "space|synthetic"
+
+[storage]
+database_path = "state/vidigami.sqlite3"
+reports_directory = "reports"
+logs_directory = "logs"
+""",
+        encoding="utf-8",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    result = runner.invoke(app, ["cron", "--config", "../checkout/config.toml"])
+
+    assert result.exit_code == 0
+    assert (checkout / "logs" / "cron-sync.log").exists()
+    assert not any(elsewhere.iterdir())
+
+
+def test_failure_in_error_handling_stays_safe(monkeypatch: Any, tmp_path: Path) -> None:
+    def failing_sync(config: Any, *, dry_run: bool = False, progress: Any = None) -> SyncSummary:
+        raise ValueError("https://signed.example/private-token")
+
+    def broken_tail(path: Path, count: int) -> str:
+        raise RuntimeError("secondary failure")
+
+    monkeypatch.setattr(cli_impl, "run_sync", failing_sync)
+    monkeypatch.setattr(cli_impl, "_tail", broken_tail)
+
+    result = runner.invoke(app, ["cron", "--config", str(_config(tmp_path))])
+
+    assert result.exit_code == 1
+    assert "scheduled sync FAILED" in result.output
+    assert "private-token" not in result.output
+    assert "Traceback" not in result.output
+
+
+def test_unwritable_log_location_reports_safely(monkeypatch: Any, tmp_path: Path) -> None:
+    _fake_sync(monkeypatch, DownloadSummary(1, 1, 1, 0))
+    config_path = _config(tmp_path)
+    (tmp_path / "logs").write_text("not a directory", encoding="utf-8")
+
+    result = runner.invoke(app, ["cron", "--config", str(config_path)])
+
+    assert result.exit_code == 1
+    assert result.output.startswith("Vidigami: scheduled sync FAILED: Could not run scheduled sync")
+
+
+def test_report_failure_keeps_sync_result(monkeypatch: Any, tmp_path: Path) -> None:
+    _fake_sync(monkeypatch, DownloadSummary(5, 5, 3, 0))
+
+    def broken_reports(*args: Any, **kwargs: Any) -> tuple[int, list[str]]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli_impl, "_write_reports", broken_reports)
+
+    result = runner.invoke(app, ["cron", "--config", str(_config(tmp_path))])
+
+    assert result.exit_code == 1
+    assert "Report writing failed (OSError)" in result.output
+    assert "2 new files downloaded" in result.output

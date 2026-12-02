@@ -179,7 +179,9 @@ is available. The command neither contacts Vidigami nor redownloads files.
 `vidigami cron` is a single unattended run built for cron: it syncs, then
 writes both reports. It takes the `sync.lock` file next to the database so
 scheduled runs never overlap, and appends progress, the full JSON results, and
-start/end times to `cron-sync.log` in `storage.logs_directory`.
+start/end times to `cron-sync.log` in `storage.logs_directory`. New files are
+created private (umask 077), and relative `[storage]` paths resolve against
+the config file's folder.
 
 It prints only when there is something to report, so cron emails you only
 then:
@@ -197,7 +199,6 @@ For a daily 17:00 run, add an entry to your user's crontab using absolute paths:
 0 17 * * * /absolute/checkout/.venv/bin/vidigami cron --config /absolute/checkout/config.toml
 ```
 
-Use absolute paths in `[storage]`, because cron does not run from the checkout.
 Cron uses the host timezone; confirm it matches the intended local timezone, including daylight saving time.
 
 ## Scheduling on macOS

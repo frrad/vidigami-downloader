@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -290,8 +291,19 @@ def cron(config_path: ConfigOption = None) -> None:
     Everything detailed goes to the log file in storage.logs_directory. Output
     appears (so cron sends mail) only for new files, failures, or a skipped run.
     """
+    # Archive, database, reports, and log are private: match the old script's umask.
+    os.umask(0o077)
+    if config_path is not None:
+        # Resolve relative [storage] paths against the config, not cron's cwd.
+        config_path = config_path.resolve()
+        os.chdir(config_path.parent)
     config = _load(config_path)
-    message, exit_code = _scheduled_run(config)
+    try:
+        message, exit_code = _scheduled_run(config)
+    except Exception as exc:
+        # Never let a traceback (which may chain private exception text) reach mail.
+        error = _safe_error(exc, f"Could not run scheduled sync ({type(exc).__name__})")
+        message, exit_code = f"Vidigami: scheduled sync FAILED: {error}", 1
     if message:
         typer.echo(message)
     raise typer.Exit(exit_code)
@@ -313,8 +325,11 @@ def _scheduled_run(config: AppConfig) -> tuple[str | None, int]:
 
         def write(line: str) -> None:
             with log_lock:
-                log.write(line + "\n")
-                log.flush()
+                try:
+                    log.write(line + "\n")
+                    log.flush()
+                except OSError:
+                    pass  # A full or broken log must not crash the sync itself.
 
         try:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -327,6 +342,7 @@ def _scheduled_run(config: AppConfig) -> tuple[str | None, int]:
             )
 
         write(f"Vidigami scheduled sync started: {_now()}")
+        summary: SyncSummary | None = None
         try:
             with ProgressReporter(write=write) as progress:
                 summary = run_sync(config, dry_run=False, progress=progress)
@@ -334,14 +350,18 @@ def _scheduled_run(config: AppConfig) -> tuple[str | None, int]:
             row_count, written = _write_reports(config, "both")
             write(json.dumps({"row_count": row_count, "files": written}, sort_keys=True))
         except Exception as exc:
-            error = _safe_error(exc, f"Sync failed ({type(exc).__name__})")
+            stage = "Sync" if summary is None else "Report writing"
+            error = _safe_error(exc, f"{stage} failed ({type(exc).__name__})")
             write(f"Vidigami scheduled sync failed: {_now()} {error}")
-            log.flush()
-            return (
-                f"Vidigami: scheduled sync FAILED: {error}\n\n"
-                f"Last log lines ({log_path}):\n{_tail(log_path, CRON_FAILURE_TAIL_LINES)}",
-                1,
-            )
+            message = f"Vidigami: scheduled sync FAILED: {error}"
+            if summary is not None:
+                new = summary.downloads.completed - summary.downloads.reused
+                message += f"\n(The sync itself finished: {new} new files downloaded.)"
+            try:
+                tail = _tail(log_path, CRON_FAILURE_TAIL_LINES)
+            except OSError:
+                tail = "(log unreadable)"
+            return f"{message}\n\nLast log lines ({log_path}):\n{tail}", 1
 
         downloads = summary.downloads
         failed = downloads.failed
