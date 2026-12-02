@@ -199,6 +199,9 @@ For a daily 17:00 run, add an entry to your user's crontab using absolute paths:
 0 17 * * * /absolute/checkout/.venv/bin/vidigami cron --config /absolute/checkout/config.toml
 ```
 
+Don't wrap it in `flock`: `vidigami cron` takes the lock itself, and an outer
+`flock` on the same file would make every run report itself as skipped.
+
 Cron uses the host timezone; confirm it matches the intended local timezone, including daylight saving time.
 
 ## Scheduling on macOS

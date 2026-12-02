@@ -293,10 +293,16 @@ def cron(config_path: ConfigOption = None) -> None:
     """
     # Archive, database, reports, and log are private: match the old script's umask.
     os.umask(0o077)
-    if config_path is not None:
-        # Resolve relative [storage] paths against the config, not cron's cwd.
-        config_path = config_path.resolve()
+    # Resolve relative [storage] paths against the config, not cron's cwd. Use
+    # absolute() rather than resolve() so a symlinked config keeps the same
+    # folder (and .env) that the other commands use.
+    config_path = (config_path or Path("config.toml")).absolute()
+    if not config_path.is_file():
+        _error(f"Vidigami cron: config file not found: {config_path}")
+    try:
         os.chdir(config_path.parent)
+    except OSError:
+        _error(f"Vidigami cron: cannot enter config folder: {config_path.parent}")
     config = _load(config_path)
     try:
         message, exit_code = _scheduled_run(config)
@@ -314,8 +320,8 @@ CRON_FAILURE_TAIL_LINES = 25
 
 
 def _scheduled_run(config: AppConfig) -> tuple[str | None, int]:
-    log_path = config.storage.logs_directory / CRON_LOG_NAME
-    lock_path = config.storage.database_path.parent / "sync.lock"
+    log_path = (config.storage.logs_directory / CRON_LOG_NAME).absolute()
+    lock_path = (config.storage.database_path.parent / "sync.lock").absolute()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -356,10 +362,13 @@ def _scheduled_run(config: AppConfig) -> tuple[str | None, int]:
             message = f"Vidigami: scheduled sync FAILED: {error}"
             if summary is not None:
                 new = summary.downloads.completed - summary.downloads.reused
-                message += f"\n(The sync itself finished: {new} new files downloaded.)"
+                message += (
+                    f"\n(The sync itself finished: {new} new files downloaded, "
+                    f"{summary.downloads.failed} failed.)"
+                )
             try:
                 tail = _tail(log_path, CRON_FAILURE_TAIL_LINES)
-            except OSError:
+            except Exception:
                 tail = "(log unreadable)"
             return f"{message}\n\nLast log lines ({log_path}):\n{tail}", 1
 

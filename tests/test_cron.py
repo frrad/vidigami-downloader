@@ -3,9 +3,11 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from vidigami_downloader import cli_impl
@@ -16,6 +18,17 @@ from vidigami_downloader.progress import ProgressEvent
 from vidigami_downloader.service import DownloadSummary, SyncSummary
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _restore_process_state() -> Iterator[None]:
+    """`vidigami cron` changes cwd and umask in-process; undo that per test."""
+    cwd = os.getcwd()
+    umask = os.umask(0o022)
+    os.umask(umask)
+    yield
+    os.chdir(cwd)
+    os.umask(umask)
 
 
 def _config(tmp_path: Path) -> Path:
@@ -208,7 +221,8 @@ def test_failure_in_error_handling_stays_safe(monkeypatch: Any, tmp_path: Path) 
     result = runner.invoke(app, ["cron", "--config", str(_config(tmp_path))])
 
     assert result.exit_code == 1
-    assert "scheduled sync FAILED" in result.output
+    assert "scheduled sync FAILED: Sync failed (ValueError)" in result.output
+    assert "(log unreadable)" in result.output
     assert "private-token" not in result.output
     assert "Traceback" not in result.output
 
@@ -236,4 +250,42 @@ def test_report_failure_keeps_sync_result(monkeypatch: Any, tmp_path: Path) -> N
 
     assert result.exit_code == 1
     assert "Report writing failed (OSError)" in result.output
-    assert "2 new files downloaded" in result.output
+    assert "2 new files downloaded, 0 failed" in result.output
+
+
+def test_missing_config_fails_cleanly(tmp_path: Path) -> None:
+    for config in (tmp_path / "missing-dir" / "config.toml", tmp_path / "missing.toml"):
+        result = runner.invoke(app, ["cron", "--config", str(config)])
+
+        assert result.exit_code == 1
+        assert "config file not found" in result.output
+        assert "Traceback" not in result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_symlinked_config_keeps_its_own_folder(monkeypatch: Any, tmp_path: Path) -> None:
+    _fake_sync(monkeypatch, DownloadSummary(1, 1, 1, 0))
+    real = tmp_path / "dotfiles" / "vidigami.toml"
+    real.parent.mkdir()
+    real.write_text(
+        """
+[vidigami]
+organization_id = "org|synthetic"
+space_id = "space|synthetic"
+
+[storage]
+logs_directory = "logs"
+database_path = "state/vidigami.sqlite3"
+reports_directory = "reports"
+""",
+        encoding="utf-8",
+    )
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "config.toml").symlink_to(real)
+
+    result = runner.invoke(app, ["cron", "--config", str(checkout / "config.toml")])
+
+    assert result.exit_code == 0
+    assert (checkout / "logs" / "cron-sync.log").exists()
+    assert sorted(path.name for path in real.parent.iterdir()) == ["vidigami.toml"]
