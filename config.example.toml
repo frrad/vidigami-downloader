@@ -18,6 +18,7 @@ media_types = ["IMAGE", "VIDEO"]
 database_path = "state/vidigami.sqlite3"
 archive_directory = "archive"
 reports_directory = "reports"
+logs_directory = "logs"
 
 [network]
 request_timeout_seconds = 30

@@ -35,8 +35,11 @@ ProgressCallback = Callable[[ProgressEvent], None]
 class ProgressReporter:
     """Keep slow requests visibly alive without flooding logs or changing stdout."""
 
-    def __init__(self, interval: float = 10.0) -> None:
+    def __init__(
+        self, interval: float = 10.0, write: Callable[[str], None] | None = None
+    ) -> None:
         self.interval = interval
+        self._output = write
         self._event = ProgressEvent("Starting sync")
         self._started = time.monotonic()
         self._lock = threading.Lock()
@@ -76,4 +79,8 @@ class ProgressReporter:
             else ""
         )
         elapsed = int(time.monotonic() - self._started)
-        typer.echo(f"[{elapsed}s] {event.stage}{counts}{details}", err=True)
+        line = f"[{elapsed}s] {event.stage}{counts}{details}"
+        if self._output is None:
+            typer.echo(line, err=True)
+        else:
+            self._output(line)

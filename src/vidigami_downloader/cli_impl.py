@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import sqlite3
+import threading
+import time
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
@@ -17,6 +23,7 @@ from .graphql import GraphQLError, GraphQLHTTPError
 from .progress import ProgressReporter
 from .reporting import rows_from_snapshot, write_csv, write_json
 from .service import (
+    SyncSummary,
     backfill_local_metadata,
     criteria_for,
     graph_client,
@@ -181,6 +188,13 @@ def sync(
             summary = run_sync(config, dry_run=dry_run, progress=progress)
     except Exception as exc:
         _error(_safe_error(exc, "Sync failed"))
+    payload = _sync_payload(summary)
+    typer.echo(json.dumps(payload, sort_keys=True))
+    if not dry_run and summary.downloads.failed:
+        raise typer.Exit(1)
+
+
+def _sync_payload(summary: SyncSummary) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "run_id": summary.result.run_id,
         "dry_run": summary.result.dry_run,
@@ -192,16 +206,14 @@ def sync(
     }
     if summary.result.album_media_count:
         payload["album_media_count"] = summary.result.album_media_count
-    if not dry_run:
+    if not summary.result.dry_run:
         payload["downloads"] = {
             "attempted": summary.downloads.attempted,
             "completed": summary.downloads.completed,
             "reused": summary.downloads.reused,
             "failed": summary.downloads.failed,
         }
-    typer.echo(json.dumps(payload, sort_keys=True))
-    if not dry_run and summary.downloads.failed:
-        raise typer.Exit(1)
+    return payload
 
 
 @app.command()
@@ -247,6 +259,13 @@ def report(
     if format not in {"json", "csv", "both"}:
         _error("format must be json, csv, or both")
     config = _load(config_path)
+    row_count, written = _write_reports(config, format, output)
+    typer.echo(json.dumps({"row_count": row_count, "files": written}, sort_keys=True))
+
+
+def _write_reports(
+    config: AppConfig, format: str, output: Path | None = None
+) -> tuple[int, list[str]]:
     store = open_store(config)
     try:
         rows = rows_from_snapshot(store.snapshot(), criteria_for(config))
@@ -257,20 +276,129 @@ def report(
     )
     written: list[str] = []
     if format in {"json", "both"}:
-        written.append(
-            str(
-                write_json(
-                    destination if format == "json" else destination.with_suffix(".json"), rows
-                )
-            )
-        )
+        target = destination if format == "json" else destination.with_suffix(".json")
+        written.append(str(write_json(target, rows)))
     if format in {"csv", "both"}:
-        written.append(
-            str(
-                write_csv(destination if format == "csv" else destination.with_suffix(".csv"), rows)
+        target = destination if format == "csv" else destination.with_suffix(".csv")
+        written.append(str(write_csv(target, rows)))
+    return len(rows), written
+
+
+@app.command()
+def cron(config_path: ConfigOption = None) -> None:
+    """Run sync and reports unattended, printing only when there is news.
+
+    Everything detailed goes to the log file in storage.logs_directory. Output
+    appears (so cron sends mail) only for new files, failures, or a skipped run.
+    """
+    # Archive, database, reports, and log are private: match the old script's umask.
+    os.umask(0o077)
+    # Resolve relative [storage] paths against the config, not cron's cwd. Use
+    # absolute() rather than resolve() so a symlinked config keeps the same
+    # folder (and .env) that the other commands use.
+    config_path = (config_path or Path("config.toml")).absolute()
+    if not config_path.is_file():
+        _error(f"Vidigami cron: config file not found: {config_path}")
+    try:
+        os.chdir(config_path.parent)
+    except OSError:
+        _error(f"Vidigami cron: cannot enter config folder: {config_path.parent}")
+    config = _load(config_path)
+    try:
+        message, exit_code = _scheduled_run(config)
+    except Exception as exc:
+        # Never let a traceback (which may chain private exception text) reach mail.
+        error = _safe_error(exc, f"Could not run scheduled sync ({type(exc).__name__})")
+        message, exit_code = f"Vidigami: scheduled sync FAILED: {error}", 1
+    if message:
+        typer.echo(message)
+    raise typer.Exit(exit_code)
+
+
+CRON_LOG_NAME = "cron-sync.log"
+CRON_FAILURE_TAIL_LINES = 25
+
+
+def _scheduled_run(config: AppConfig) -> tuple[str | None, int]:
+    log_path = (config.storage.logs_directory / CRON_LOG_NAME).absolute()
+    lock_path = (config.storage.database_path.parent / "sync.lock").absolute()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+
+    with lock_path.open("a") as lock_file, log_path.open("a", encoding="utf-8") as log:
+        log_lock = threading.Lock()
+
+        def write(line: str) -> None:
+            with log_lock:
+                try:
+                    log.write(line + "\n")
+                    log.flush()
+                except OSError:
+                    pass  # A full or broken log must not crash the sync itself.
+
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            write(f"Vidigami scheduled sync skipped: {_now()} (another sync holds the lock)")
+            return (
+                f"Vidigami: scheduled sync skipped because another sync is still running.\n"
+                f"Lock: {lock_path}",
+                0,
             )
-        )
-    typer.echo(json.dumps({"row_count": len(rows), "files": written}, sort_keys=True))
+
+        write(f"Vidigami scheduled sync started: {_now()}")
+        summary: SyncSummary | None = None
+        try:
+            with ProgressReporter(write=write) as progress:
+                summary = run_sync(config, dry_run=False, progress=progress)
+            write(json.dumps(_sync_payload(summary), sort_keys=True))
+            row_count, written = _write_reports(config, "both")
+            write(json.dumps({"row_count": row_count, "files": written}, sort_keys=True))
+        except Exception as exc:
+            stage = "Sync" if summary is None else "Report writing"
+            error = _safe_error(exc, f"{stage} failed ({type(exc).__name__})")
+            write(f"Vidigami scheduled sync failed: {_now()} {error}")
+            message = f"Vidigami: scheduled sync FAILED: {error}"
+            if summary is not None:
+                new = summary.downloads.completed - summary.downloads.reused
+                message += (
+                    f"\n(The sync itself finished: {new} new files downloaded, "
+                    f"{summary.downloads.failed} failed.)"
+                )
+            try:
+                tail = _tail(log_path, CRON_FAILURE_TAIL_LINES)
+            except Exception:
+                tail = "(log unreadable)"
+            return f"{message}\n\nLast log lines ({log_path}):\n{tail}", 1
+
+        downloads = summary.downloads
+        failed = downloads.failed
+        exit_code = 1 if failed else 0
+        write(f"Vidigami scheduled sync finished: {_now()} exit={exit_code}")
+
+    new = downloads.completed - downloads.reused
+    if not new and not failed:
+        return None, 0
+    elapsed = int(time.monotonic() - started)
+    noun = "file" if new == 1 else "files"
+    lines = [f"Vidigami: {new} new {noun} downloaded"]
+    if failed:
+        lines[0] += f", {failed} FAILED"
+    lines.append(
+        f"Archive total: {downloads.completed} · failed: {failed} · took {elapsed}s"
+    )
+    lines.append(f"Log: {log_path}")
+    return "\n".join(lines), exit_code
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _tail(path: Path, count: int) -> str:
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        return "".join(deque(handle, maxlen=count)).rstrip("\n")
 
 
 @app.command()
